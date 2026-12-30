@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#05080c">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>FPV · iPhone</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+    html, body {
+      margin: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #05080c; color: #e8f1f8;
+      font: 500 13px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+      touch-action: none;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+
+    /* Лёгкий FPV-объектив: виньетка + тонкие сканлайны */
+    .lens {
+      position: fixed; inset: 0; pointer-events: none;
+      background: radial-gradient(circle at 50% 50%, transparent 56%, rgba(0,0,0,0.48) 100%);
+    }
+    .osd {
+      position: fixed; inset: 0; pointer-events: none;
+      padding: calc(12px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+      display: flex; flex-direction: column; justify-content: space-between;
+      text-shadow: 0 1px 4px rgba(0,0,0,0.9);
+    }
+    .osd-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; font-size: 12px; letter-spacing: 0.04em; }
+    .osd-stats { display: flex; flex-direction: column; gap: 4px; }
+    .hud-actions { display: flex; gap: 8px; pointer-events: auto; }
+    button {
+      background: rgba(8, 12, 18, 0.58); color: #eef6ff;
+      border: 1px solid rgba(255,255,255,0.24); border-radius: 10px;
+      padding: 8px 12px; font: 700 12px system-ui, -apple-system, sans-serif;
+      backdrop-filter: blur(8px);
+    }
+    button:active { transform: scale(0.96); }
+    .crosshair {
+      position: fixed; left: 50%; top: 50%; width: 22px; height: 22px;
+      margin: -11px 0 0 -11px; pointer-events: none;
+    }
+    .crosshair::before, .crosshair::after {
+      content: ""; position: absolute; background: rgba(255,255,255,0.65);
+    }
+    .crosshair::before { left: 10px; top: 0; width: 2px; height: 22px; }
+    .crosshair::after { top: 10px; left: 0; height: 2px; width: 22px; }
+
+    .horizon {
+      position: fixed; left: 50%; top: 50%; width: 92px; height: 2px;
+      margin: -1px 0 0 -46px; pointer-events: none;
+      border-top: 1px solid rgba(255,255,255,0.38);
+      transform-origin: center center;
+    }
+
+    .sticks { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
+    .stick {
+      position: relative; width: 132px; height: 132px; border-radius: 50%;
+      background: radial-gradient(circle, rgba(14,20,28,0.28), rgba(6,10,16,0.48));
+      border: 1px solid rgba(255,255,255,0.22);
+      pointer-events: auto; backdrop-filter: blur(6px);
+    }
+    .knob {
+      position: absolute; left: 50%; top: 50%; width: 50px; height: 50px;
+      margin: -25px 0 0 -25px; border-radius: 50%;
+      background: rgba(232,244,255,0.82);
+      box-shadow: 0 3px 12px rgba(0,0,0,0.55);
+      will-change: transform;
+    }
+  </style>
+</head>
+<body>
+  <div class="lens"></div>
+  <div class="horizon" id="horizon"></div>
+  <div class="crosshair"></div>
+
+  <div class="osd">
+    <div class="osd-top">
+      <div class="osd-stats">
+        <div id="statMain">ALT 0.0m · SPD 0km/h</div>
+        <div id="statSub">BAT 4.18V · THR 0% · MODE ANGLE</div>
+      </div>
+      <div class="hud-actions">
+        <button id="modeBtn" type="button">ANGLE</button>
+        <button id="resetBtn" type="button">START</button>
+      </div>
+    </div>
+
+    <div class="sticks">
+      <div class="stick" id="leftStick"><div class="knob" id="leftKnob"></div></div>
+      <div class="stick" id="rightStick"><div class="knob" id="rightKnob"></div></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.169.0/build/three.module.js';
+
+    // --- Рендер под iPhone ---
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    document.body.prepend(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x9abbd1);
+    scene.fog = new THREE.FogExp2(0x9abbd1, 0.0020);
+
+    const camera = new THREE.PerspectiveCamera(94, innerWidth / innerHeight, 0.05, 950);
+
+    // Освещение
+    const sun = new THREE.DirectionalLight(0xfff0d4, 2.3);
+    sun.position.set(180, 140, 80);
+    scene.add(sun, new THREE.HemisphereLight(0xc2dcf0, 0x3b4d36, 0.95));
+
+    // --- Элементы дрона, видимые в камере (стойки и пропы) ---
+    const frameGroup = new THREE.Group();
+    const carbonMat = new THREE.MeshStandardMaterial({ color: 0x15181c, roughness: 0.45, metalness: 0.5 });
+    const propMat = new THREE.MeshStandardMaterial({ color: 0x222933, roughness: 0.3, transparent: true, opacity: 0.55 });
+    const armGeo = new THREE.BoxGeometry(0.03, 0.012, 0.28);
+    const armL = new THREE.Mesh(armGeo, carbonMat);
+    armL.position.set(-0.14, -0.11, -0.20);
+    armL.rotation.set(0.18, 0.42, 0);
+    const armR = armL.clone();
+    armR.position.x = 0.14;
+    armR.rotation.y = -0.42;
+
+    const propGeo = new THREE.CylinderGeometry(0.10, 0.10, 0.004, 18);
+    const propL = new THREE.Mesh(propGeo, propMat);
+    propL.position.set(-0.19, -0.09, -0.29);
+    const propR = propL.clone();
+    propR.position.x = 0.19;
+
+    frameGroup.add(armL, armR, propL, propR);
+    camera.add(frameGroup);
+    scene.add(camera);
+
+    // --- Море ---
+    const sea = new THREE.Mesh(
+      new THREE.PlaneGeometry(2400, 2400),
+      new THREE.MeshStandardMaterial({ color: 0x144560, roughness: 0.22, metalness: 0.48 })
+    );
+    sea.rotation.x = -Math.PI / 2;
+    scene.add(sea);
+
+    // --- Рельеф (поля, холмы, берег) ---
+    const terrainGeo = new THREE.PlaneGeometry(1400, 1400, 128, 128);
+    terrainGeo.rotateX(-Math.PI / 2);
+    const pos = terrainGeo.attributes.position;
+    const heightAt = (x, z) => {
+      const coast = (z + 250) * 0.038;
+      const hills = Math.sin(x * 0.011) * Math.cos(z * 0.011) * 18 + Math.sin((x + z) * 0.024) * 5;
+      return Math.max(-5, coast + hills);
+    };
+    for (let i = 0; i < pos.count; i++) {
+      pos.setY(i, heightAt(pos.getX(i), pos.getZ(i)));
+    }
+    terrainGeo.computeVertexNormals();
+    const terrain = new THREE.Mesh(
+      terrainGeo,
+      new THREE.MeshStandardMaterial({ color: 0x4d663c, roughness: 0.96 })
+    );
+    scene.add(terrain);
+
+    // Стартовая площадка (бетонная плита)
+    const padX = 0, padZ = -70;
+    const padY = heightAt(padX, padZ);
+    const pad = new THREE.Mesh(
+      new THREE.CylinderGeometry(4.2, 4.6, 0.35, 24),
+      new THREE.MeshStandardMaterial({ color: 0x5f656b, roughness: 0.9 })
+    );
+    pad.position.set(padX, padY + 0.15, padZ);
+    scene.add(pad);
+
+    // --- Лес (InstancedMesh) ---
+    const treeCount = 460;
+    const trunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.32, 0.48, 4.2, 5), new THREE.MeshStandardMaterial({ color: 0x4b3828 }), treeCount);
+    const crown = new THREE.InstancedMesh(new THREE.ConeGeometry(2.5, 9.2, 6), new THREE.MeshStandardMaterial({ color: 0x224227 }), treeCount);
+    const dummy = new THREE.Object3D();
+    let placed = 0;
+    for (let i = 0; i < treeCount * 2 && placed < treeCount; i++) {
+      const x = (Math.random() - 0.5) * 760;
+      const z = (Math.random() - 0.5) * 760;
+      if (Math.hypot(x - padX, z - padZ) < 16) continue;
+      const y = heightAt(x, z);
+      if (y < 2.2) continue;
+      dummy.position.set(x, y + 2.1, z);
+      dummy.scale.setScalar(0.8 + Math.random() * 0.75);
+      dummy.updateMatrix();
+      trunk.setMatrixAt(placed, dummy.matrix);
+      dummy.position.set(x, y + 7.6, z);
+      dummy.updateMatrix();
+      crown.setMatrixAt(placed, dummy.matrix);
+      placed++;
+    }
+    scene.add(trunk, crown);
+
+    // --- Дома ---
+    const houseGeo = new THREE.BoxGeometry(11, 7, 9.5);
+    const houseMat = new THREE.MeshStandardMaterial({ color: 0x8f887d, roughness: 0.85 });
+    for (let i = 0; i < 16; i++) {
+      const x = -110 + (i % 4) * 32 + (Math.random() - 0.5) * 6;
+      const z = 45 + Math.floor(i / 4) * 28;
+      const h = new THREE.Mesh(houseGeo, houseMat);
+      h.position.set(x, heightAt(x, z) + 3.5, z);
+      scene.add(h);
+    }
+
+    // --- Техника в движении ---
+    const vehicles = [];
+    const vehGeo = new THREE.BoxGeometry(3.2, 2.1, 7.2);
+    const vehMat = new THREE.MeshStandardMaterial({ color: 0x525d49, roughness: 0.68 });
+    for (let i = 0; i < 5; i++) {
+      const v = new THREE.Mesh(vehGeo, vehMat);
+      v.userData.offset = i * 18;
+      vehicles.push(v);
+      scene.add(v);
+    }
+
+    // --- Звук пропов (активируется первым тапом) ---
+    let audioCtx = null, osc = null, gainNode = null;
+    function initAudio() {
+      if (audioCtx) return;
+      try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        osc = audioCtx.createOscillator();
+        gainNode = audioCtx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.value = 95;
+        gainNode.gain.value = 0.0;
+        osc.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        osc.start();
+      } catch {}
+    }
+    addEventListener('pointerdown', initAudio, { once: true });
+
+    // --- Режимы и состояние дрона ---
+    const MODES = ['ANGLE', 'HORIZON', 'ACRO'];
+    let modeIndex = 0;
+
+    const drone = {
+      pos: new THREE.Vector3(padX, padY + 0.55, padZ),
+      vel: new THREE.Vector3(),
+      yaw: 0, pitch: 0.14, roll: 0, // лёгкий наклон камеры как на настоящем FPV
+      rateYaw: 0, ratePitch: 0, rateRoll: 0,
+      bat: 4.18
+    };
+
+    const raw = { thr: 0, yaw: 0, pitch: 0, roll: 0 };
+    const smooth = { thr: 0, yaw: 0, pitch: 0, roll: 0 };
+
+    const expo = (v, e = 0.35) => v * (1 - e) + v * v * v * e;
+
+    function bindStick(stickEl, knobEl, onMove, isThrottle = false) {
+      let id = null;
+      const maxR = 42;
+      const setKnob = (dx, dy) => { knobEl.style.transform = `translate3d(${dx}px, ${dy}px, 0)`; };
+
+      stickEl.addEventListener('pointerdown', e => {
+        id = e.pointerId;
+        stickEl.setPointerCapture(id);
+        update(e);
+      });
+      const update = e => {
+        if (e.pointerId !== id) return;
+        const r = stickEl.getBoundingClientRect();
+        let dx = e.clientX - (r.left + r.width / 2);
+        let dy = e.clientY - (r.top + r.height / 2);
+        const len = Math.hypot(dx, dy);
+        if (len > maxR) { dx = dx / len * maxR; dy = dy / len * maxR; }
+        setKnob(dx, dy);
+        onMove(dx / maxR, -dy / maxR);
+      };
+      const end = e => {
+        if (e.pointerId !== id) return;
+        id = null;
+        if (isThrottle) {
+          // Газ плавно падает в 0 при отпускании
+          setKnob(0, maxR * 0.7);
+          onMove(0, -1);
+        } else {
+          setKnob(0, 0);
+          onMove(0, 0);
+        }
+      };
+      stickEl.addEventListener('pointermove', update);
+      stickEl.addEventListener('pointerup', end);
+      stickEl.addEventListener('pointercancel', end);
+      if (isThrottle) setKnob(0, maxR * 0.7);
+    }
+
+    bindStick(leftStick, leftKnob, (x, y) => {
+      raw.yaw = expo(x, 0.45);
+      raw.thr = Math.max(0, Math.min(1, (y + 1) * 0.5));
+    }, true);
+
+    bindStick(rightStick, rightKnob, (x, y) => {
+      raw.roll = expo(x, 0.4);
+      raw.pitch = expo(y, 0.4);
+    });
+
+    const modeBtn = document.getElementById('modeBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    modeBtn.onclick = () => {
+      modeIndex = (modeIndex + 1) % MODES.length;
+      modeBtn.textContent = MODES[modeIndex];
+    };
+    resetBtn.onclick = () => {
+      drone.pos.set(padX, padY + 0.55, padZ);
+      drone.vel.set(0, 0, 0);
+      drone.yaw = 0; drone.pitch = 0.14; drone.roll = 0;
+      drone.rateYaw = drone.ratePitch = drone.rateRoll = 0;
+      drone.bat = 4.18;
+    };
+
+    const keys = new Set();
+    addEventListener('keydown', e => keys.add(e.code));
+    addEventListener('keyup', e => keys.delete(e.code));
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    const statMain = document.getElementById('statMain');
+    const statSub = document.getElementById('statSub');
+    const horizonEl = document.getElementById('horizon');
+    let last = performance.now();
+
+    function loop(now) {
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+
+      // Клавиатура для теста с ПК
+      let targetThr = raw.thr;
+      let targetYaw = raw.yaw;
+      let targetPitch = raw.pitch;
+      let targetRoll = raw.roll;
+      if (keys.has('KeyW')) targetThr = 0.88;
+      if (keys.has('KeyS')) targetThr = 0.0;
+      if (keys.has('KeyA')) targetYaw = -0.8;
+      if (keys.has('KeyD')) targetYaw = 0.8;
+      if (keys.has('ArrowUp')) targetPitch = 0.7;
+      if (keys.has('ArrowDown')) targetPitch = -0.7;
+      if (keys.has('ArrowLeft')) targetRoll = -0.7;
+      if (keys.has('ArrowRight')) targetRoll = 0.7;
+
+      // Сглаживание джойстика
+      const k = 1 - Math.exp(-14 * dt);
+      smooth.thr += (targetThr - smooth.thr) * k;
+      smooth.yaw += (targetYaw - smooth.yaw) * k;
+      smooth.pitch += (targetPitch - smooth.pitch) * k;
+      smooth.roll += (targetRoll - smooth.roll) * k;
+
+      // Движение колонны
+      const t = now * 0.001;
+      for (const v of vehicles) {
+        const z = ((t * 14 + v.userData.offset) % 360) - 120;
+        const x = Math.sin(z * 0.015) * 45;
+        v.position.set(x, heightAt(x, z) + 1.05, z);
+        v.rotation.y = Math.cos(z * 0.015) * 0.4;
+      }
+
+      // Физика режимов: ANGLE / HORIZON / ACRO
+      const mode = MODES[modeIndex];
+      drone.rateYaw += (-smooth.yaw * 2.4 - drone.rateYaw) * k;
+      drone.yaw += drone.rateYaw * dt;
+
+      if (mode === 'ANGLE') {
+        drone.pitch += (smooth.pitch * 0.58 - drone.pitch) * Math.min(1, dt * 8);
+        drone.roll += (-smooth.roll * 0.68 - drone.roll) * Math.min(1, dt * 8);
+      } else if (mode === 'HORIZON') {
+        const maxStick = Math.max(Math.abs(smooth.pitch), Math.abs(smooth.roll));
+        if (maxStick > 0.75) {
+          drone.pitch += smooth.pitch * 3.2 * dt;
+          drone.roll -= smooth.roll * 3.6 * dt;
+        } else {
+          drone.pitch += (smooth.pitch * 0.7 - drone.pitch) * Math.min(1, dt * 6);
+          drone.roll += (-smooth.roll * 0.8 - drone.roll) * Math.min(1, dt * 6);
+        }
+      } else {
+        // ACRO
+        drone.ratePitch += (smooth.pitch * 3.8 - drone.ratePitch) * k;
+        drone.rateRoll += (-smooth.roll * 4.2 - drone.rateRoll) * k;
+        drone.pitch += drone.ratePitch * dt;
+        drone.roll += drone.rateRoll * dt;
+      }
+
+      const euler = new THREE.Euler(drone.pitch, drone.yaw, drone.roll, 'YXZ');
+      const upVec = new THREE.Vector3(0, 1, 0).applyEuler(euler);
+      const thrust = smooth.thr * 24.5;
+
+      drone.vel.addScaledVector(upVec, thrust * dt);
+      drone.vel.y -= 9.81 * dt;
+      drone.vel.multiplyScalar(Math.exp(-1.15 * dt));
+      drone.pos.addScaledVector(drone.vel, dt);
+
+      const ground = Math.max(0.4, heightAt(drone.pos.x, drone.pos.z) + 0.55);
+      if (drone.pos.y < ground) {
+        drone.pos.y = ground;
+        if (drone.vel.y < 0) drone.vel.y = 0;
+        drone.vel.multiplyScalar(0.84);
+      }
+
+      camera.position.copy(drone.pos);
+      camera.quaternion.setFromEuler(euler);
+
+      // Лёгкое вращение пропов и звук
+      const spin = 8 + smooth.thr * 90;
+      propL.rotation.y += spin * dt;
+      propR.rotation.y -= spin * dt;
+      if (osc && gainNode && audioCtx && audioCtx.state === 'running') {
+        osc.frequency.setTargetAtTime(75 + smooth.thr * 210, audioCtx.currentTime, 0.05);
+        gainNode.gain.setTargetAtTime(0.015 + smooth.thr * 0.045, audioCtx.currentTime, 0.05);
+      }
+
+      // OSD и искусственный горизонт
+      const spd = Math.round(drone.vel.length() * 3.6);
+      const alt = Math.max(0, drone.pos.y - ground).toFixed(1);
+      const thrPct = Math.round(smooth.thr * 100);
+      drone.bat = Math.max(3.3, drone.bat - (0.002 + smooth.thr * 0.012) * dt);
+      statMain.textContent = `ALT ${alt}m · SPD ${spd}km/h`;
+      statSub.textContent = `BAT ${drone.bat.toFixed(2)}V · THR ${thrPct}% · ${mode}`;
+      horizonEl.style.transform = `rotate(${-THREE.MathUtils.radToDeg(drone.roll)}deg) translateY(${THREE.MathUtils.radToDeg(drone.pitch) * 1.4}px)`;
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
